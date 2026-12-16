@@ -53,7 +53,26 @@ final class StringDictionaryPruning {
 
     private static final Logger logger = LogManager.getLogger(StringDictionaryPruning.class);
 
+    /**
+     * Largest dictionary page, as the footer reports it, that a probe will fetch. A larger one is
+     * typically a high-cardinality column: preloading it for every row group and discarding it
+     * when a match is found costs more (humongous allocations, extra bytes read) than the rare
+     * drop saves. Small dictionaries are the ones that can miss entirely.
+     */
+    static final long MAX_PROBED_DICTIONARY_BYTES = 256 * 1024;
+
     private StringDictionaryPruning() {}
+
+    /**
+     * {@code true} when the footer proves the dictionary page is larger than
+     * {@link #MAX_PROBED_DICTIONARY_BYTES}. The size is the gap between the dictionary page and the
+     * first data page. When the offsets are not usable the size is unknown and the probe is allowed.
+     */
+    static boolean dictionaryTooLarge(ColumnChunkMetaData meta) {
+        long dictionaryOffset = meta.getDictionaryPageOffset();
+        long firstDataOffset = meta.getFirstDataPageOffset();
+        return dictionaryOffset > 0 && firstDataOffset > dictionaryOffset && firstDataOffset - dictionaryOffset > MAX_PROBED_DICTIONARY_BYTES;
+    }
 
     /**
      * Columns whose dictionary pages can still eliminate {@code block}. Empty when nothing should
@@ -208,7 +227,7 @@ final class StringDictionaryPruning {
                 return Result.MIGHT;
             }
             ColumnChunkMetaData meta = columns.get(ColumnPath.get(path));
-            if (meta == null || ParquetFormatReader.dictionaryFilterReadsDictionary(meta) == false) {
+            if (meta == null || ParquetFormatReader.dictionaryFilterReadsDictionary(meta) == false || dictionaryTooLarge(meta)) {
                 return Result.MIGHT;
             }
             String dot = meta.getPath().toDotString();
