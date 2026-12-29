@@ -12,9 +12,13 @@ import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.schema.MessageType;
@@ -22,6 +26,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LongBlock;
@@ -33,6 +38,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -50,8 +56,12 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * A row window is a partition of one row group. Concatenating the windows reproduces the unwindowed read,
@@ -119,6 +129,49 @@ public class ParquetRowWindowReadTests extends ESTestCase {
         assertThat(countRows(reader, object, data.length, -1, -1), equalTo((long) ROWS));
     }
 
+    /** The index rebuilt from page headers must name the same pages as the one the writer stored. */
+    public void testWindowPageIndexMatchesTheWrittenOffsetIndex() throws Exception {
+        byte[] data = writeIds(5_000, 256);
+        StorageObject object = memory(data, false);
+        try (
+            ParquetFileReader file = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(object, FooterByteCache.fromSettings(Settings.EMPTY), blockFactory.breaker()),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            BlockMetaData block = file.getFooter().getBlocks().get(0);
+            ColumnChunkMetaData column = block.getColumns().get(0);
+            OffsetIndex written = file.readOffsetIndex(column);
+            OffsetIndex rebuilt = WindowPageIndex.read(object, column, block.getRowCount());
+            assertThat(rebuilt.getPageCount(), equalTo(written.getPageCount()));
+            assertThat(rebuilt.getPageCount(), greaterThan(10));
+            for (int page = 0; page < written.getPageCount(); page++) {
+                assertThat(rebuilt.getOffset(page), equalTo(written.getOffset(page)));
+                assertThat(rebuilt.getCompressedPageSize(page), equalTo(written.getCompressedPageSize(page)));
+                assertThat(rebuilt.getFirstRowIndex(page), equalTo(written.getFirstRowIndex(page)));
+            }
+            // Headers that do not add up to the group's rows give no index, so the chunk is read whole.
+            assertThat(WindowPageIndex.read(object, column, block.getRowCount() + 1), nullValue());
+        }
+    }
+
+    /** Once the page index of a chunk is known, a window fetches its own pages and not the chunk. */
+    public void testWindowFetchesOnlyItsPages() throws Exception {
+        int rows = 20_000;
+        byte[] data = writeIds(rows, 1024);
+        AtomicLong bytesRead = new AtomicLong();
+        StorageObject object = memory(data, false, bytesRead);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        List<Long> ids = new ArrayList<>(readIds(reader, object, data.length, 0, rows / 10));
+        bytesRead.set(0);
+        ids.addAll(readIds(reader, object, data.length, rows / 10, rows / 5));
+        assertThat(bytesRead.get(), lessThan(data.length / 4L));
+        bytesRead.set(0);
+        ids.addAll(readIds(reader, object, data.length, rows / 5, rows));
+        assertThat(bytesRead.get(), lessThan(data.length * 9L / 10));
+        assertThat(ids, equalTo(readIds(reader, object, data.length, -1, -1)));
+    }
+
     public void testCachedSingleGroupRowCountRefusesRemote() throws Exception {
         byte[] data = writeIds();
         StorageObject local = memory(data, false);
@@ -174,6 +227,10 @@ public class ParquetRowWindowReadTests extends ESTestCase {
     }
 
     private static byte[] writeIds() throws IOException {
+        return writeIds(ROWS, 64);
+    }
+
+    private static byte[] writeIds(int rows, int pageSize) throws IOException {
         MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("id").named("ids");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         SimpleGroupFactory groups = new SimpleGroupFactory(schema);
@@ -182,11 +239,11 @@ public class ParquetRowWindowReadTests extends ESTestCase {
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
                 .withDictionaryEncoding(false)
-                .withPageSize(64)
+                .withPageSize(pageSize)
                 .withConf(new PlainParquetConfiguration())
                 .build()
         ) {
-            for (int i = 0; i < ROWS; i++) {
+            for (int i = 0; i < rows; i++) {
                 Group row = groups.newGroup();
                 row.add("id", (long) i);
                 writer.write(row);
@@ -196,6 +253,11 @@ public class ParquetRowWindowReadTests extends ESTestCase {
     }
 
     private static StorageObject memory(byte[] data, boolean async) {
+        return memory(data, async, new AtomicLong());
+    }
+
+    /** {@code bytesRead} counts every byte a ranged read asks for. */
+    private static StorageObject memory(byte[] data, boolean async, AtomicLong bytesRead) {
         return new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
@@ -219,6 +281,7 @@ public class ParquetRowWindowReadTests extends ESTestCase {
             public InputStream newStream(long position, long length) {
                 int pos = (int) position;
                 int len = (int) Math.min(length, data.length - position);
+                bytesRead.addAndGet(len);
                 return new ByteArrayInputStream(data, pos, len);
             }
 

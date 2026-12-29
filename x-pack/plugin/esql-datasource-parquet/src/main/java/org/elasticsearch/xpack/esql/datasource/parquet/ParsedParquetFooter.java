@@ -17,10 +17,15 @@ import org.apache.parquet.format.Statistics;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
+import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * A parsed Parquet footer plus the thrift exactness bits parquet-java drops.
@@ -31,6 +36,12 @@ final class ParsedParquetFooter {
 
     private final ParquetMetadata metadata;
     private final BoundExactness exactness;
+
+    /**
+     * Offset indexes rebuilt from page headers, by column chunk start. Empty for a chunk whose headers could not
+     * be turned into one. A few dozen bytes a page, and it lives and dies with the footer.
+     */
+    private final ConcurrentHashMap<Long, Optional<OffsetIndex>> windowPageIndexes = new ConcurrentHashMap<>();
 
     ParsedParquetFooter(ParquetMetadata metadata, BoundExactness exactness) {
         this.metadata = metadata;
@@ -48,6 +59,12 @@ final class ParsedParquetFooter {
 
     BoundExactness exactness() {
         return exactness;
+    }
+
+    /** The index {@code read} built for the chunk at {@code chunkStart}. Built once: later callers wait for it. */
+    @Nullable
+    OffsetIndex windowPageIndex(long chunkStart, Supplier<OffsetIndex> read) {
+        return windowPageIndexes.computeIfAbsent(chunkStart, k -> Optional.ofNullable(read.get())).orElse(null);
     }
 
     /**

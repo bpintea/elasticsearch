@@ -48,6 +48,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -76,6 +77,9 @@ final class PreloadedRowGroupMetadata implements Releasable {
 
     private final Map<String, ColumnIndex> columnIndexes;
     private final Map<String, OffsetIndex> offsetIndexes;
+
+    /** Offset indexes rebuilt from page headers for a row window, see {@link WindowPageIndex}. */
+    private final Map<String, OffsetIndex> windowOffsetIndexes = new ConcurrentHashMap<>();
 
     /**
      * Pre-fetched dictionary-page and bloom-filter byte chunks for predicate columns, keyed by
@@ -1001,7 +1005,14 @@ final class PreloadedRowGroupMetadata implements Releasable {
     }
 
     OffsetIndex getOffsetIndex(int rowGroupOrdinal, String columnPath) {
-        return offsetIndexes.get(key(rowGroupOrdinal, columnPath));
+        String key = key(rowGroupOrdinal, columnPath);
+        OffsetIndex index = offsetIndexes.get(key);
+        return index != null ? index : windowOffsetIndexes.get(key);
+    }
+
+    /** Stands in for the offset index the file does not carry for this column chunk. */
+    void addWindowOffsetIndex(int rowGroupOrdinal, String columnPath, OffsetIndex index) {
+        windowOffsetIndexes.put(key(rowGroupOrdinal, columnPath), index);
     }
 
     boolean hasColumnIndexes() {

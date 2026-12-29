@@ -35,6 +35,7 @@ import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.InputFile;
 import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.io.api.Binary;
@@ -2675,6 +2676,30 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return null;
         }
         return loadSplitRanges(object, parsed);
+    }
+
+    /**
+     * The data pages of {@code column}, read from its page headers once per cached footer. {@code null} when the
+     * footer is not cached or the headers cannot be indexed: the caller then reads the chunk whole.
+     */
+    @Nullable
+    OffsetIndex windowPageIndex(StorageObject object, ColumnChunkMetaData column, long groupRows) {
+        try {
+            FooterByteCache.Key cacheKey = FooterByteCache.Key.keyFor(object);
+            ParsedParquetFooter parsed = cacheKey == null ? null : parsedFooters.get(cacheKey);
+            if (parsed == null) {
+                return null;
+            }
+            return parsed.windowPageIndex(column.getStartingPos(), () -> {
+                try {
+                    return WindowPageIndex.read(object, column, groupRows);
+                } catch (IOException e) {
+                    return null;
+                }
+            });
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     /**

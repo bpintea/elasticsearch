@@ -2207,6 +2207,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     triggerNextRowGroupPrefetch();
                     continue;
                 }
+                if (syncFallback && window != null) {
+                    indexWindowPages(block);
+                }
                 if (syncFallback) {
                     switch (retryOrFailRequiredGroupMiss(prefetch)) {
                         case WORK -> {
@@ -3323,6 +3326,27 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
         }
         return false;
+    }
+
+    /**
+     * Gives each projected chunk that has no offset index one rebuilt from its page headers, so the fetch and
+     * the page readers below take only the pages this window overlaps. A chunk that cannot be indexed is read
+     * whole, as before.
+     */
+    private void indexWindowPages(BlockMetaData block) {
+        if (preloadedMetadata == null) {
+            return;
+        }
+        StorageObject object = storageObjectForFallback();
+        for (ColumnChunkMetaData column : block.getColumns()) {
+            String path = column.getPath().toDotString();
+            if (projectedColumnPaths.contains(path) && preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path) == null) {
+                OffsetIndex index = formatReader.windowPageIndex(object, column, block.getRowCount());
+                if (index != null) {
+                    preloadedMetadata.addWindowOffsetIndex(rowGroupOrdinal, path, index);
+                }
+            }
+        }
     }
 
     /** The split's row window clipped to this group, or {@code null} when the split reads the group whole. */
