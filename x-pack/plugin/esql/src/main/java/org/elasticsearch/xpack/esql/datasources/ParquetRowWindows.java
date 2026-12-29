@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Cuts one Parquet row group into several row windows so a query that pruning reduced to a handful of groups
@@ -26,6 +27,13 @@ final class ParquetRowWindows {
     /** Smallest window. A group is cut only when two of these fit. */
     static final int MIN_ROWS = 16_384;
 
+    /**
+     * Uncompressed bytes of the widest projected column a window must cover. Writers close a data page near 1 MB
+     * and a window decodes every page it overlaps, so windows narrower than a few pages repeat each other's work:
+     * on a single-page column chunk every window costs as much as the whole group.
+     */
+    static final long MIN_WINDOW_BYTES = 8L << 20;
+
     static final String ROW_START = "_parquet_row_start";
     static final String ROW_END = "_parquet_row_end";
     static final String SLICE_BYTES = "_parquet_slice_bytes";
@@ -33,11 +41,35 @@ final class ParquetRowWindows {
     private ParquetRowWindows() {}
 
     /**
-     * How many pieces each candidate group receives. {@code deficit} is the number of extra splits wanted.
-     * A piece is added to the group whose current pieces are the widest, and never so that a piece would fall
-     * below {@link #MIN_ROWS}.
+     * Splits to aim for. Half the drivers: windows of one group do not share its fetch or decode, so the summed
+     * work grows with the window count, and past this point drivers wait for a core instead of scanning.
      */
-    static int[] pieces(long[] rowCounts, int deficit) {
+    static int target(int taskConcurrency) {
+        return Math.max(1, taskConcurrency / 2);
+    }
+
+    /**
+     * Most pieces a group may be cut into: one per {@link #MIN_WINDOW_BYTES} of its widest projected column. The
+     * footer has no page count, so the column's uncompressed size stands in for it. An unknown projection or
+     * size leaves the group whole.
+     */
+    static int maxPieces(SplitStats stats, Set<String> projected) {
+        long widest = 0;
+        for (String name : projected) {
+            int column = stats.findColumn(name);
+            if (column >= 0) {
+                widest = Math.max(widest, stats.sizeBytes(column));
+            }
+        }
+        return Math.clamp(widest / MIN_WINDOW_BYTES, 1, Integer.MAX_VALUE);
+    }
+
+    /**
+     * How many pieces each candidate group receives. {@code deficit} is the number of extra splits wanted.
+     * A piece is added to the group whose current pieces are the widest, never past the group's
+     * {@code maxPieces} and never so that a piece would fall below {@link #MIN_ROWS}.
+     */
+    static int[] pieces(long[] rowCounts, int[] maxPieces, int deficit) {
         int[] pieces = new int[rowCounts.length];
         for (int i = 0; i < pieces.length; i++) {
             pieces[i] = 1;
@@ -47,7 +79,7 @@ final class ParquetRowWindows {
             long bestRowsPerPiece = -1;
             int bestPieces = Integer.MAX_VALUE;
             for (int i = 0; i < rowCounts.length; i++) {
-                if (rowCounts[i] / (pieces[i] + 1L) < MIN_ROWS) {
+                if (pieces[i] >= maxPieces[i] || rowCounts[i] / (pieces[i] + 1L) < MIN_ROWS) {
                     continue;
                 }
                 long rowsPerPiece = rowCounts[i] / pieces[i];

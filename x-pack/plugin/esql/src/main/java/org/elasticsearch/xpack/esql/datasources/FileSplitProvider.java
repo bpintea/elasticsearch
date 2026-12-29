@@ -6284,8 +6284,9 @@ public class FileSplitProvider implements SplitProvider {
         if (context.minTransportVersion().supports(ParquetRowWindows.VERSION) == false || context.rowLimit() != FormatReader.NO_LIMIT) {
             return splits;
         }
-        int target = Math.max(1, context.taskConcurrency());
-        if (splits.isEmpty() || splits.size() >= target) {
+        int target = ParquetRowWindows.target(context.taskConcurrency());
+        Set<String> projected = context.querySchema().names();
+        if (splits.isEmpty() || splits.size() >= target || projected.isEmpty()) {
             return splits;
         }
         List<Expression> filter = dataColumnStatsFilter(context);
@@ -6297,6 +6298,7 @@ public class FileSplitProvider implements SplitProvider {
         FormatReader reader = null;
         int[] indexes = new int[splits.size()];
         long[] rows = new long[splits.size()];
+        int[] maxPieces = new int[splits.size()];
         int candidates = 0;
         try {
             try {
@@ -6320,10 +6322,12 @@ public class FileSplitProvider implements SplitProvider {
                             fileSplit.splitStats(),
                             true
                         ) == SplitFilterClassifier.SplitMatch.AMBIGUOUS) {
-                        long groupRows = singleRowGroupRows(rangeReader, fileSplit, context, hoistedProvider);
+                        int most = ParquetRowWindows.maxPieces(fileSplit.splitStats(), projected);
+                        long groupRows = most > 1 ? singleRowGroupRows(rangeReader, fileSplit, context, hoistedProvider) : -1;
                         if (groupRows >= 2L * ParquetRowWindows.MIN_ROWS) {
                             indexes[candidates] = i;
                             rows[candidates] = groupRows;
+                            maxPieces[candidates] = most;
                             candidates++;
                         }
                     }
@@ -6335,7 +6339,7 @@ public class FileSplitProvider implements SplitProvider {
         if (candidates == 0) {
             return splits;
         }
-        int[] pieces = ParquetRowWindows.pieces(Arrays.copyOf(rows, candidates), target - splits.size());
+        int[] pieces = ParquetRowWindows.pieces(Arrays.copyOf(rows, candidates), maxPieces, target - splits.size());
         boolean any = false;
         for (int piece : pieces) {
             if (piece > 1) {

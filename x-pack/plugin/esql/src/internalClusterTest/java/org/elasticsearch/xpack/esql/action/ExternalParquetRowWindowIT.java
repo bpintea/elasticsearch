@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
@@ -26,58 +27,64 @@ import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQuery
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * A pruned scan that leaves fewer row groups than drivers cuts each into row windows. The windows of a group must
- * count its rows once, also for a file that projects no column and is read by the count-only iterator.
+ * A pruned scan that leaves fewer row groups than drivers cuts a group into row windows when a projected column is
+ * wide enough to span several data pages. The windows of a group must return its rows once.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 1)
 public class ExternalParquetRowWindowIT extends AbstractExternalDataSourceIT {
 
     private static final int ROWS = 40_000;
     private static final int ONE_GROUP = 64 * 1024 * 1024;
+    /** Makes {@code s} about 17 MB for the group: two windows' worth, not three. */
+    private static final int WIDTH = 420;
+    private static final String WIDE = " | WHERE x < 100 | STATS c = COUNT(*), w = MAX(LENGTH(s))";
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(ParquetDataSourcePlugin.class);
     }
 
-    /**
-     * {@code b.parquet} has no {@code x}. Under {@code union_by_name} its projection is empty and the residual filter
-     * keeps every row, so each of its windows goes through the count-only iterator.
-     */
-    public void testUnionByNameCountOnlyWindows() throws Exception {
-        String dataset = registerDataset("row_windows", writeFiles(), Map.of("schema_resolution", "union_by_name"));
-        assertThat("each group is cut in two", countHundredPlusB(dataset), equalTo(4));
+    public void testWideColumnIsCut() throws Exception {
+        String dataset = registerDataset("row_windows", writeFile(), Map.of());
+        assertThat(splitsScanned(dataset, WIDE, List.of(100L, WIDTH)), equalTo(2));
     }
 
-    /** A {@code max_errors} budget is charged per split, so a budgeted read keeps each group whole. */
-    public void testErrorBudgetKeepsGroupsWhole() throws Exception {
-        String dataset = registerDataset(
-            "row_windows_budget",
-            writeFiles(),
-            Map.of("schema_resolution", "union_by_name", "error_mode", "skip_row", "max_errors", 1)
-        );
-        assertThat(countHundredPlusB(dataset), equalTo(2));
+    /** Every window decodes a narrow chunk in full, so a query that projects only those keeps the group whole. */
+    public void testNarrowColumnsKeepTheGroupWhole() throws Exception {
+        String dataset = registerDataset("row_windows_narrow", writeFile(), Map.of());
+        assertThat(splitsScanned(dataset, " | WHERE x < 100 | STATS c = COUNT(*), m = MAX(x)", List.of(100L, 99L)), equalTo(1));
     }
 
-    private String writeFiles() throws IOException {
+    /** A {@code max_errors} budget is charged per split, so a budgeted read keeps the group whole. */
+    public void testErrorBudgetKeepsTheGroupWhole() throws Exception {
+        String dataset = registerDataset("row_windows_budget", writeFile(), Map.of("error_mode", "skip_row", "max_errors", 1));
+        assertThat(splitsScanned(dataset, WIDE, List.of(100L, WIDTH)), equalTo(1));
+    }
+
+    private String writeFile() throws IOException {
         Path dir = createTempDir().resolve("row_windows");
         Files.createDirectories(dir);
-        writeParquet(dir.resolve("a.parquet"), "message test { required int64 x; required int64 y; }", ROWS, ONE_GROUP, (g, row) -> {
-            g.add("x", (long) row);
-            g.add("y", (long) row);
-        });
-        writeParquet(dir.resolve("b.parquet"), "message test { required int64 y; }", ROWS, ONE_GROUP, (g, row) -> g.add("y", (long) row));
+        String pad = "x".repeat(WIDTH - 8);
+        writeParquet(
+            dir.resolve("a.parquet"),
+            "message test { required int64 x; required binary s (UTF8); }",
+            ROWS,
+            ONE_GROUP,
+            (g, row) -> {
+                g.add("x", (long) row);
+                g.add("s", String.format(Locale.ROOT, "%08d", row) + pad);
+            }
+        );
         return StoragePath.fileUri(dir) + "/*.parquet";
     }
 
-    /** Asserts the count (100 rows of {@code a} plus all of {@code b}) and returns the number of splits scanned. */
-    private int countHundredPlusB(String dataset) {
-        String query = "FROM " + dataset + " | WHERE COALESCE(x, 0) < 100 | STATS c = COUNT(*)";
+    /** Asserts the single result row and returns the number of splits scanned. */
+    private int splitsScanned(String dataset, String commands, List<Object> expected) {
         QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 8).build());
-        EsqlQueryRequest request = syncEsqlQueryRequest(query).pragmas(pragmas).acceptedPragmaRisks(true);
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + dataset + commands).pragmas(pragmas).acceptedPragmaRisks(true);
         request.profile(true);
         try (EsqlQueryResponse response = run(request, TIMEOUT)) {
-            assertThat(getValuesList(response), equalTo(List.of(List.of((long) ROWS + 100))));
+            assertThat(getValuesList(response), equalTo(List.of(expected)));
             return response.getExecutionInfo().queryProfile().splitsScanned();
         }
     }

@@ -12,6 +12,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
@@ -20,10 +21,39 @@ import static org.hamcrest.Matchers.nullValue;
 public class ParquetRowWindowsTests extends ESTestCase {
 
     public void testPiecesSpreadAndHonorTheMinimum() {
-        assertArrayEquals(new int[] { 1, 1 }, ParquetRowWindows.pieces(new long[] { 100_000, 100_000 }, 0));
-        assertArrayEquals(new int[] { 2, 2 }, ParquetRowWindows.pieces(new long[] { 100_000, 100_000 }, 2));
+        int[] free = { 100, 100 };
+        assertArrayEquals(new int[] { 1, 1 }, ParquetRowWindows.pieces(new long[] { 100_000, 100_000 }, free, 0));
+        assertArrayEquals(new int[] { 2, 2 }, ParquetRowWindows.pieces(new long[] { 100_000, 100_000 }, free, 2));
         // 40_000 / 3 drops below the minimum, so the extra deficit is left unused.
-        assertArrayEquals(new int[] { 2 }, ParquetRowWindows.pieces(new long[] { 40_000 }, 10));
+        assertArrayEquals(new int[] { 2 }, ParquetRowWindows.pieces(new long[] { 40_000 }, free, 10));
+    }
+
+    public void testPiecesStopAtTheGroupCap() {
+        // The capped group's share of the deficit goes to the other one.
+        assertArrayEquals(new int[] { 1, 4 }, ParquetRowWindows.pieces(new long[] { 500_000, 500_000 }, new int[] { 1, 8 }, 3));
+        assertArrayEquals(new int[] { 2, 1 }, ParquetRowWindows.pieces(new long[] { 500_000, 500_000 }, new int[] { 2, 1 }, 6));
+    }
+
+    public void testTargetIsHalfTheDrivers() {
+        assertThat(ParquetRowWindows.target(25), equalTo(12));
+        assertThat(ParquetRowWindows.target(1), equalTo(1));
+        assertThat(ParquetRowWindows.target(0), equalTo(1));
+    }
+
+    public void testMaxPiecesFollowTheWidestProjectedColumn() {
+        SplitStats.Builder builder = new SplitStats.Builder();
+        builder.rowCount(500_000);
+        builder.sizeBytes(builder.addColumn("flag"), 50_000);
+        builder.sizeBytes(builder.addColumn("hash"), ParquetRowWindows.MIN_WINDOW_BYTES - 1);
+        builder.sizeBytes(builder.addColumn("url"), 5 * ParquetRowWindows.MIN_WINDOW_BYTES + 1);
+        builder.addColumn("unsized");
+        SplitStats stats = builder.build();
+
+        assertThat(ParquetRowWindows.maxPieces(stats, Set.of("flag", "url")), equalTo(5));
+        // A chunk of a page or two is decoded in full by every window, so it is not cut.
+        assertThat(ParquetRowWindows.maxPieces(stats, Set.of("flag", "hash")), equalTo(1));
+        assertThat(ParquetRowWindows.maxPieces(stats, Set.of("unsized", "missing")), equalTo(1));
+        assertThat(ParquetRowWindows.maxPieces(stats, Set.of()), equalTo(1));
     }
 
     public void testWindowStatsScaleTheSliceAndDropExtrema() {
