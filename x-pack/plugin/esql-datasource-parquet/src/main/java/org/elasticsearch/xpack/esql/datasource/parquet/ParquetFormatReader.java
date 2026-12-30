@@ -1539,13 +1539,31 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (footerRegion <= availableTail.length) {
                 ParsedParquetFooter parsed = parseFooterForSync(object, length, availableTail);
                 if (cacheable && fromCache == false) {
-                    boolean exactSliceOnly = wholeFileRead && length > FOOTER_TAIL_PREFETCH_BYTES;
+                    // Keep only footer + 8 unless the bytes are a whole small file: a 64 KiB tail per
+                    // entry lets the byte budget hold ~10x fewer footers than exact slices do.
+                    boolean exactSliceOnly = length > FOOTER_TAIL_PREFETCH_BYTES;
                     putFooterBytes(cacheKey, availableTail, (int) footerRegion, exactSliceOnly);
                 }
                 return parsed;
             }
         }
         return readExactAndParseFooter(object, length, cacheKey, cacheable, (int) footerRegion);
+    }
+
+    /**
+     * The bytes to keep in {@link #footerBytes} for a tail read: the whole tail when it is the whole
+     * file (a small file is cached whole, see {@code wholeFileIsFooter}), otherwise only the trailing
+     * {@code footer + 8} slice, so the byte budget holds as many footers as possible.
+     */
+    private static byte[] footerSliceForCache(byte[] tailBytes, long length) {
+        if (tailBytes.length >= length || tailBytes.length < PARQUET_TRAILER_BYTES) {
+            return tailBytes;
+        }
+        long footerRegion = (long) footerLengthFromTrailer(ByteBuffer.wrap(tailBytes)) + PARQUET_TRAILER_BYTES;
+        if (footerRegion <= PARQUET_TRAILER_BYTES || footerRegion >= tailBytes.length) {
+            return tailBytes;
+        }
+        return Arrays.copyOfRange(tailBytes, tailBytes.length - (int) footerRegion, tailBytes.length);
     }
 
     private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen, boolean exactSliceOnly) {
@@ -2112,7 +2130,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 try {
                     ParsedParquetFooter footer = parseParsedFooterFromTail(object, length, tailBytes);
                     if (tailSource == TailSource.STORAGE_READ && cacheKey != null) {
-                        footerBytes.put(cacheKey, tailBytes);
+                        footerBytes.put(cacheKey, footerSliceForCache(tailBytes, length));
                     }
                     released.onResponse(footer);
                 } catch (Exception e) {
