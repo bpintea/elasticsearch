@@ -327,34 +327,6 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     }
 
     /**
-     * Builds a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the capacity at least once.
-     * If building it fails, for example because the breaker trips, the capacity and the grow threshold are as they were
-     * and the current core is untouched, so the table keeps working.
-     */
-    private BigCore newBigCore(int minSize) {
-        final int oldCapacity = capacity;
-        final int oldMask = mask;
-        final int oldNextGrowSize = nextGrowSize;
-        final int oldGrowCount = growCount;
-        boolean success = false;
-        try {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            BigCore core = new BigCore();
-            success = true;
-            return core;
-        } finally {
-            if (success == false) {
-                capacity = oldCapacity;
-                mask = oldMask;
-                nextGrowSize = oldNextGrowSize;
-                growCount = oldGrowCount;
-            }
-        }
-    }
-
-    /**
      * Open addressed hash table the probes by triangle numbers. Empty
      * {@code id}s are encoded as {@code -1}. This hash table can't
      * grow, and is instead replaced by a {@link BigCore}.
@@ -496,15 +468,14 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         }
 
         void transitionToBigCore() {
-            transitionToBigCore(0);
-        }
-
-        void transitionToBigCore(int minSize) {
-            // the small core is released only once the big core exists, so a failure leaves the table as it was
-            bigCore = newBigCore(minSize);
-            rehash(slots.length);
-            close();
-            smallCore = null;
+            int oldCapacity = growTracking();
+            try {
+                bigCore = new BigCore();
+                rehash(oldCapacity);
+            } finally {
+                close();
+                smallCore = null;
+            }
         }
 
         void clear() {
@@ -785,15 +756,28 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         }
 
         private void grow() {
-            grow(0);
+            int oldCapacity = growTracking();
+            try {
+                BigCore newBigCore = new BigCore();
+                rehash(oldCapacity, newBigCore);
+                bigCore = newBigCore;
+            } finally {
+                close();
+            }
         }
 
         void grow(int minSize) {
-            // this core is released only once the new one exists, so a failure leaves the table as it was
-            BigCore newBigCore = newBigCore(minSize);
-            rehash(controlData.length - BYTE_VECTOR_LANES, newBigCore);
-            bigCore = newBigCore;
-            close();
+            do {
+                growTracking();
+            } while (nextGrowSize < minSize);
+            int oldCapacity = controlData.length - BYTE_VECTOR_LANES;
+            try {
+                BigCore newBigCore = new BigCore();
+                rehash(oldCapacity, newBigCore);
+                bigCore = newBigCore;
+            } finally {
+                close();
+            }
         }
 
         /**
@@ -803,20 +787,15 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             final BytesRef key = new BytesRef();
             final int preSize = size;
             if (preSize == 0) {
-                int i = 0;
-                try {
-                    for (; i < len; i++) {
-                        keys.get(i, key);
-                        final long hash64 = hash64(key);
-                        final int id = (int) bytesRefs.size();
-                        // the bytes go first: a key whose bytes could not be appended is not in the table
-                        bytesRefs.append(key);
-                        insert(hash(hash64), control(hash64), id);
-                        ids[i] = id;
-                    }
-                } finally {
-                    size = i;
+                for (int i = 0; i < len; i++) {
+                    keys.get(i, key);
+                    final long hash64 = hash64(key);
+                    final int id = (int) bytesRefs.size();
+                    insert(hash(hash64), control(hash64), id);
+                    bytesRefs.append(key);
+                    ids[i] = id;
                 }
+                size = len;
                 return true;
             }
             for (int i = 0; i < len; i++) {
@@ -833,21 +812,15 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             key.bytes = data;
             final int preSize = size;
             if (preSize == 0) {
-                int id = 0;
-                try {
-                    for (; id < len; id++) {
-                        key.offset = offsets[id];
-                        key.length = offsets[id + 1] - offsets[id];
-                        final long hash64 = hash64(key);
-                        final int keyId = (int) bytesRefs.size();
-                        // the bytes go first: a key whose bytes could not be appended is not in the table
-                        bytesRefs.append(key);
-                        insert(hash(hash64), control(hash64), keyId);
-                        ids[id] = id;
-                    }
-                } finally {
-                    size = id;
+                for (int id = 0; id < len; id++) {
+                    key.offset = offsets[id];
+                    key.length = offsets[id + 1] - offsets[id];
+                    final long hash64 = hash64(key);
+                    insert(hash(hash64), control(hash64), (int) bytesRefs.size());
+                    bytesRefs.append(key);
+                    ids[id] = id;
                 }
+                size = len;
                 return true;
             }
             for (int i = 0; i < len; i++) {
@@ -866,20 +839,14 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             key.length = fixedLength;
             final int preSize = size;
             if (preSize == 0) {
-                int id = 0;
-                try {
-                    for (; id < len; id++) {
-                        key.offset = id * fixedLength;
-                        final long hash64 = hash64(key);
-                        final int keyId = (int) bytesRefs.size();
-                        // the bytes go first: a key whose bytes could not be appended is not in the table
-                        bytesRefs.append(key);
-                        insert(hash(hash64), control(hash64), keyId);
-                        ids[id] = id;
-                    }
-                } finally {
-                    size = id;
+                for (int id = 0; id < len; id++) {
+                    key.offset = id * fixedLength;
+                    final long hash64 = hash64(key);
+                    insert(hash(hash64), control(hash64), (int) bytesRefs.size());
+                    bytesRefs.append(key);
+                    ids[id] = id;
                 }
+                size = len;
                 return true;
             }
             for (int i = 0; i < len; i++) {
@@ -998,8 +965,10 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         }
         if (nextGrowSize < minSize) {
             if (smallCore != null) {
-                // one step, so a failure leaves the table as it was
-                smallCore.transitionToBigCore(minSize);
+                smallCore.transitionToBigCore();
+                if (nextGrowSize < minSize) {
+                    bigCore.grow(minSize);
+                }
             } else {
                 bigCore.grow(minSize);
             }
