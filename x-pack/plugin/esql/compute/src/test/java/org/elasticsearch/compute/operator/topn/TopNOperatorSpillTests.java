@@ -1251,6 +1251,93 @@ public class TopNOperatorSpillTests extends ComputeTestCase {
     }
 
     /**
+     * The one trip the row loop sees that is not a row's: the merge of the heap's new keys into the global top-K, which
+     * asks the breaker of that structure once the row is in the heap. An armed run with its headroom in hand, which a
+     * row's trip would switch, leaves this one alone: nothing is spilled, the row is in the heap once, and the failure
+     * is the query's, as it is for an operator that never spills.
+     */
+    public void testATripOfTheGlobalMergeIsNotARowsTrip() throws Exception {
+        int rows = 1_600;
+        long[] keys = uniqueKeys(rows);
+        BytesRef[] values = randomValues(rows, 4 * 1024, 4 * 1024);
+        MemorySpillStore store = new MemorySpillStore(
+            MemorySpillStore.Completion.INLINE,
+            null,
+            Long.MAX_VALUE,
+            "test.spill",
+            new Random(randomLong())
+        );
+        // the input is built apart from the node breaker, which is to account the operator's own state alone
+        List<Page> input = input(blockFactory(), keys, values, 50);
+        try {
+            // armed past 6 MB, which 1,500 of the rows are; the policy would switch only past 12 MB less the page and the
+            // node, at 8.1 MB, has room for every row: it is the global top-K alone that says no
+            BlockFactory node = blockFactory(ByteSizeValue.ofKb(8 * 1024 + 100));
+            DriverContext ctx = spillingDriverContext(node, ByteSizeValue.ofMb(12), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+            ByteSizeValue globalLimit = ByteSizeValue.ofMb(16);
+            CircuitBreaker global = blockFactory(globalLimit).breaker();
+            SharedMinCompetitive.Supplier minCompetitive = new SharedMinCompetitive.Supplier(
+                global,
+                List.of(new SharedMinCompetitive.KeyConfig(ElementType.LONG, DEFAULT_UNSORTABLE, true, false))
+            );
+            // every row that enters the heap is merged at once, and the global heap has room for each: a merge allocates
+            TopNOperator.GlobalTopKMergeConfig merge = new TopNOperator.GlobalTopKMergeConfig(
+                new SharedGlobalTopK.Supplier(global, rows, minCompetitive),
+                10_000,
+                1
+            );
+            try (
+                TopNOperator op = new TopNOperator.TopNOperatorFactory(
+                    rows,
+                    List.of(ElementType.LONG, ElementType.BYTES_REF),
+                    List.of(DEFAULT_UNSORTABLE, DEFAULT_UNSORTABLE),
+                    List.of(new TopNOperator.SortOrder(0, true, false)),
+                    100,
+                    Long.MAX_VALUE,
+                    TopNOperator.InputOrdering.NOT_SORTED,
+                    minCompetitive,
+                    merge,
+                    null
+                ).get(ctx)
+            ) {
+                int p = 0;
+                while (op.valueStore() == null) {
+                    assertTrue(op.needsInput());
+                    Page page = input.get(p);
+                    input.set(p++, null);
+                    op.addInput(page);
+                }
+                assertTrue("a page is left for the trip", p < input.size());
+                assertTrue(op.needsInput());
+                int heapBefore = op.inputQueue.size();
+                long room = globalLimit.getBytes() - global.getUsed();
+                global.addWithoutBreaking(room);
+                try {
+                    Page page = input.get(p);
+                    input.set(p, null);
+                    expectThrows(CircuitBreakingException.class, () -> op.addInput(page));
+                } finally {
+                    global.addWithoutBreaking(-room);
+                }
+                assertThat("the global top-K tripped", global.getTrippedCount(), equalTo(1L));
+                assertThat("the node did not", node.breaker().getTrippedCount(), equalTo(0L));
+                assertThat("nothing went to the lane", ((TopNOperatorStatus) op.status()).rowsSpilled(), equalTo(0L));
+                assertThat("the row whose merge tripped is in the heap once", op.inputQueue.size(), equalTo(heapBefore + 1));
+            }
+        } finally {
+            for (Page page : input) {
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+            closeSpillingScopes();
+            PlainActionFuture<Void> shutdown = new PlainActionFuture<>();
+            store.shutdown(shutdown);
+            shutdown.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
      * The node's side of the question whether to arm: the query is far from its budget, and it is other queries that
      * hold half of the node's request breaker, a real one here, which reports its limit as a test's block factory's
      * does not. The operator arms a run, which it does not on a node with room; nothing is spilled, the budget being

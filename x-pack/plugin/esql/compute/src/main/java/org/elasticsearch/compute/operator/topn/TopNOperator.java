@@ -374,6 +374,12 @@ public class TopNOperator implements Operator, Accountable {
      * parallel operator, which take the pages of an exchange buffer as they come.
      */
     private boolean pagesFollowNeedsInput;
+    /**
+     * The trip of the breaker in a merge into the global top-K, if one tripped. Its keys are of rows already in the heap,
+     * so it is not the trip of a row on its way in: {@link #spillAfterTrip} lets it through.
+     */
+    @Nullable
+    private CircuitBreakingException globalKeysTrip;
 
     public TopNOperator(
         BlockFactory blockFactory,
@@ -527,73 +533,66 @@ public class TopNOperator implements Operator, Accountable {
                 return;
             }
 
-            for (int i = 0; i < page.getPositionCount(); i++) {
-                try {
+            // The loop is the one of an operator that never spills, row for row. What a trip of the breaker comes to is
+            // decided once, out here, where the row it happened at is still known.
+            int i = 0;
+            try {
+                for (; i < page.getPositionCount(); i++) {
                     if (spare == null) {
                         spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
                     } else {
                         spare.clear();
                     }
                     rowFiller.writeKey(i, spare);
-                } catch (CircuitBreakingException e) {
-                    modified |= spillAfterTrip(e, page, rowFiller, i);
-                    break;
-                }
 
-                // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
-                // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
-                // breaker), spare is not left in both the queue and the spare field (which would double-close).
-                if (inputQueue.size() < inputQueue.topCount) {
-                    // Heap not yet full, just add elements
-                    try {
+                    // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
+                    // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
+                    // breaker), spare is not left in both the queue and the spare field (which would double-close).
+                    if (inputQueue.size() < inputQueue.topCount) {
+                        // Heap not yet full, just add elements
                         rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
-                    if (globalTopK != null) {
-                        spare.contributed = false;
-                        uncontributedGlobalKeys++;
-                    }
-                    inputQueue.add(spare);
-                    spare = null;
-                    modified = true;
-                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
-                        flushPendingGlobalKeys();
-                    }
-                } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
-                    // Heap full AND this node fits in it.
-                    TopNRow nextSpare = inputQueue.top();
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
-                    if (globalTopK != null) {
-                        boolean evictedWasUncontributed = nextSpare.contributed == false;
-                        spare.contributed = false;
-                        if (evictedWasUncontributed == false) {
+                        if (globalTopK != null) {
+                            spare.contributed = false;
                             uncontributedGlobalKeys++;
                         }
-                    }
-                    inputQueue.updateTop(spare);
-                    spare = nextSpare;
-                    modified = true;
-                    if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
-                        flushPendingGlobalKeys();
-                    }
-                } else if (inputOrdering == InputOrdering.SORTED) {
-                    /*
-                     The queue (min-heap) is full and we have sorted input for the input page. Any other element that comes after the one
-                     we just compared will be greater or equal than any other one in the queue, so we can short circuit the execution here.
+                        inputQueue.add(spare);
+                        spare = null;
+                        modified = true;
+                        if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                            flushPendingGlobalKeys();
+                        }
+                    } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
+                        // Heap full AND this node fits in it.
+                        TopNRow nextSpare = inputQueue.top();
+                        rowFiller.writeValues(i, spare);
+                        if (globalTopK != null) {
+                            boolean evictedWasUncontributed = nextSpare.contributed == false;
+                            spare.contributed = false;
+                            if (evictedWasUncontributed == false) {
+                                uncontributedGlobalKeys++;
+                            }
+                        }
+                        inputQueue.updateTop(spare);
+                        spare = nextSpare;
+                        modified = true;
+                        if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                            flushPendingGlobalKeys();
+                        }
+                    } else if (inputOrdering == InputOrdering.SORTED) {
+                        /*
+                         The queue (min-heap) is full and we have sorted input for the input page. Any other element that comes after the
+                         one we just compared will be greater or equal than any other one in the queue, so we can short circuit the
+                         execution here.
 
-                     Note we always need to check whether the min-heap top's is greater or equal than the current element. For example: we
-                     could have processed all the data from a first data node, have a full queue (a partial result), but a page from a
-                     second data node could interleave with our partial result in arbitrary ways.
-                     */
-                    break;
+                         Note we always need to check whether the min-heap top's is greater or equal than the current element. For example:
+                         we could have processed all the data from a first data node, have a full queue (a partial result), but a page from
+                         a second data node could interleave with our partial result in arbitrary ways.
+                         */
+                        break;
+                    }
                 }
+            } catch (CircuitBreakingException e) {
+                modified |= spillAfterTrip(e, page, rowFiller, i);
             }
 
             if (modified) {
@@ -631,6 +630,9 @@ public class TopNOperator implements Operator, Accountable {
                 if (globalTopK.mergeKeys(pendingGlobalKeys)) {
                     minCompetitiveUpdates++;
                 }
+            } catch (CircuitBreakingException e) {
+                globalKeysTrip = e;
+                throw e;
             } finally {
                 pendingGlobalKeys.clear();
             }
@@ -797,10 +799,11 @@ public class TopNOperator implements Operator, Accountable {
      * heap, at its shell, its keys or its values, the shell being allocated with room for values as wide as the last.
      * With a value run armed and its headroom in hand the heap's values go to the lane now, whatever they free, and
      * the page's rows from this one on after them; without, the failure is the query's, as it is for an operator that
-     * never spills. Returns whether the heap changed.
+     * never spills. So is the one other trip the row loop can see, that of a merge into the global top-K: its row is in
+     * the heap by then. Returns whether the heap changed.
      */
     private boolean spillAfterTrip(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
-        if (run == null || run.canSwitch() == false) {
+        if (run == null || e == globalKeysTrip || run.canSwitch() == false) {
             throw e;
         }
         run.switchToValueRun();
