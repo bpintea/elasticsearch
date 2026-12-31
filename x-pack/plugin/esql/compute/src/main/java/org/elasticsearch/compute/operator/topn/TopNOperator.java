@@ -352,7 +352,8 @@ public class TopNOperator implements Operator, Accountable {
 
     private final InputOrdering inputOrdering;
 
-    // ---- spilling: the value run, see TopNValueStore
+    // ---- spilling: the value run, see TopNValueStore. What it adds to the operator are references, which come after
+    // the fields above: one primitive, be it a boolean, would move every reference of an operator that never spills.
 
     /**
      * Where the value store appears, present exactly when the query may spill. Null otherwise, and the operator is then
@@ -360,20 +361,12 @@ public class TopNOperator implements Operator, Accountable {
      */
     @Nullable
     private final LazyValueStore valueStore;
-    /** Whether {@link #valueStore} is this operator's to close, rather than the parallel operator's it is a worker of. */
-    private final boolean ownsValueStore;
     /**
      * The value run and all it knows, null until the query is half way to its budget: an operator of a query that
      * stays clear of its budget makes neither a store nor a lane, and its rows are plain {@link TopNRow}s.
      */
     @Nullable
     private ValueRun run;
-    /**
-     * Whether every page reaches this operator after {@link #needsInput} said it may, as a driver feeds its operators:
-     * the value run may then keep the rest of a page for later. Not so for the workers and the merge target of the
-     * parallel operator, which take the pages of an exchange buffer as they come.
-     */
-    private boolean pagesFollowNeedsInput;
 
     public TopNOperator(
         BlockFactory blockFactory,
@@ -469,13 +462,24 @@ public class TopNOperator implements Operator, Accountable {
         this.parallelWorkerConfig = parallelWorkerConfig;
         if (sharedStore != null) {
             this.valueStore = sharedStore;
-            this.ownsValueStore = false;
         } else {
             QueryScope scope = driverContext == null ? null : driverContext.queryScope();
-            this.valueStore = scope != null && scope.spillEnabled() ? new LazyValueStore(driverContext, scope) : null;
-            this.ownsValueStore = valueStore != null;
+            this.valueStore = scope != null && scope.spillEnabled() ? new LazyValueStore(this, driverContext, scope) : null;
         }
-        this.pagesFollowNeedsInput = sharedStore == null;
+    }
+
+    /** Whether {@link #valueStore} is this operator's to close, rather than the parallel operator's it is a worker of. */
+    private boolean ownsValueStore() {
+        return valueStore != null && valueStore.owner == this;
+    }
+
+    /**
+     * Whether every page reaches this operator after {@link #needsInput} said it may, as a driver feeds its operators:
+     * the value run may then keep the rest of a page for later. Not so for the workers and the merge target of the
+     * parallel operator, which take the pages of an exchange buffer as they come.
+     */
+    private boolean pagesFollowNeedsInput() {
+        return ownsValueStore() && valueStore.ownerPromoted == false;
     }
 
     @Override
@@ -519,38 +523,25 @@ public class TopNOperator implements Operator, Accountable {
                 return;
             }
             RowFiller rowFiller = new RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
-            if (valueStore != null && startPage(page)) {
-                // the second regime: the rows this page adds hand their values to the lane
-                if (run.addRows(page, rowFiller, 0)) {
-                    updateMinCompetitive();
-                }
+            if (valueStore != null && addRowsWithRun(page, rowFiller)) {
+                // a value run is armed and took the rows; the loop below is that of an operator that never spills
                 return;
             }
 
             for (int i = 0; i < page.getPositionCount(); i++) {
-                try {
-                    if (spare == null) {
-                        spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
-                    } else {
-                        spare.clear();
-                    }
-                    rowFiller.writeKey(i, spare);
-                } catch (CircuitBreakingException e) {
-                    modified |= spillAfterTrip(e, page, rowFiller, i);
-                    break;
+                if (spare == null) {
+                    spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                } else {
+                    spare.clear();
                 }
+                rowFiller.writeKey(i, spare);
 
                 // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
                 // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
                 // breaker), spare is not left in both the queue and the spare field (which would double-close).
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
+                    rowFiller.writeValues(i, spare);
                     if (globalTopK != null) {
                         spare.contributed = false;
                         uncontributedGlobalKeys++;
@@ -564,12 +555,7 @@ public class TopNOperator implements Operator, Accountable {
                 } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
+                    rowFiller.writeValues(i, spare);
                     if (globalTopK != null) {
                         boolean evictedWasUncontributed = nextSpare.contributed == false;
                         spare.contributed = false;
@@ -610,6 +596,88 @@ public class TopNOperator implements Operator, Accountable {
                 receiveNanos += System.nanoTime() - start;
             }
         }
+    }
+
+    /**
+     * The rows of a page for an operator whose query may spill, once a value run is armed: the run's own loop after
+     * the switch, and before it the loop of {@link #addInput} with the backstop of {@link #spillAfterTrip} at the
+     * three places a row can trip the breaker before it enters the heap. Returns false, the page untouched, while
+     * no run is armed: no trip can become a spill then, and the rows are for {@link #addInput}'s loop, which is the
+     * loop of an operator that never spills and has nothing of this in it. The three loops change together.
+     */
+    private boolean addRowsWithRun(Page page, RowFiller rowFiller) {
+        if (startPage(page)) {
+            // the second regime: the rows this page adds hand their values to the lane
+            if (run.addRows(page, rowFiller, 0)) {
+                updateMinCompetitive();
+            }
+            return true;
+        }
+        if (run == null) {
+            return false;
+        }
+        boolean modified = false;
+        for (int i = 0; i < page.getPositionCount(); i++) {
+            try {
+                if (spare == null) {
+                    spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                } else {
+                    spare.clear();
+                }
+                rowFiller.writeKey(i, spare);
+            } catch (CircuitBreakingException e) {
+                modified |= spillAfterTrip(e, page, rowFiller, i);
+                break;
+            }
+
+            // As in addInput, the values are written before the queue is modified.
+            if (inputQueue.size() < inputQueue.topCount) {
+                try {
+                    rowFiller.writeValues(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
+                }
+                if (globalTopK != null) {
+                    spare.contributed = false;
+                    uncontributedGlobalKeys++;
+                }
+                inputQueue.add(spare);
+                spare = null;
+                modified = true;
+                if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                    flushPendingGlobalKeys();
+                }
+            } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
+                TopNRow nextSpare = inputQueue.top();
+                try {
+                    rowFiller.writeValues(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
+                }
+                if (globalTopK != null) {
+                    boolean evictedWasUncontributed = nextSpare.contributed == false;
+                    spare.contributed = false;
+                    if (evictedWasUncontributed == false) {
+                        uncontributedGlobalKeys++;
+                    }
+                }
+                inputQueue.updateTop(spare);
+                spare = nextSpare;
+                modified = true;
+                if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                    flushPendingGlobalKeys();
+                }
+            } else if (inputOrdering == InputOrdering.SORTED) {
+                // see addInput: nothing after this row competes
+                break;
+            }
+        }
+        if (modified) {
+            updateMinCompetitive();
+        }
+        return true;
     }
 
     private void maybeMergeGlobalTopK() {
@@ -1002,7 +1070,7 @@ public class TopNOperator implements Operator, Accountable {
          * merge target of the parallel operator, which has nowhere to keep one.
          */
         private void park(CircuitBreakingException e, Page page, RowFiller rowFiller, int position) {
-            if (pagesFollowNeedsInput == false || lane.failure() != null) {
+            if (pagesFollowNeedsInput() == false || lane.failure() != null) {
                 throw e;
             }
             boolean freeing = lane.quiescent() == false;
@@ -1330,6 +1398,10 @@ public class TopNOperator implements Operator, Accountable {
      * arms a value run first: a query that stays clear of its budget never makes one.
      */
     private static final class LazyValueStore implements Releasable {
+        /** The operator that made the store, as against the workers the parallel operator spawns from it. */
+        private final TopNOperator owner;
+        /** Whether the owner became the merge target of the parallel operator; only the owner reads and writes it. */
+        private boolean ownerPromoted;
         private final DriverContext driverContext;
         private final QueryScope scope;
         @Nullable
@@ -1338,7 +1410,8 @@ public class TopNOperator implements Operator, Accountable {
         private int segmentRecords = TopNValueStore.SEGMENT_RECORDS;
         private boolean closed;
 
-        LazyValueStore(DriverContext driverContext, QueryScope scope) {
+        LazyValueStore(TopNOperator owner, DriverContext driverContext, QueryScope scope) {
+            this.owner = owner;
             this.driverContext = driverContext;
             this.scope = scope;
         }
@@ -1433,7 +1506,9 @@ public class TopNOperator implements Operator, Accountable {
             return this;
         }
         if (rowsReceived > parallelWorkerConfig.promotionThresholdRows()) {
-            pagesFollowNeedsInput = false;
+            if (valueStore != null) {
+                valueStore.ownerPromoted = true;
+            }
             return new ParallelTopNOperator(parallelWorkerConfig, driverContext, this);
         }
         return this;
@@ -1481,7 +1556,7 @@ public class TopNOperator implements Operator, Accountable {
             globalTopK,
             originTable,
             run,
-            ownsValueStore ? valueStore : null
+            ownsValueStore() ? valueStore : null
         );
         // Aggressively null these so they can be GCed more quickly, and so that close() is idempotent.
         spare = null;
@@ -1514,7 +1589,7 @@ public class TopNOperator implements Operator, Accountable {
 
     @Override
     public Status status() {
-        TopNValueStore store = ownsValueStore ? valueStore.created() : null;
+        TopNValueStore store = ownsValueStore() ? valueStore.created() : null;
         return new TopNOperatorStatus(
             receiveNanos,
             emitNanos,
