@@ -519,38 +519,25 @@ public class TopNOperator implements Operator, Accountable {
                 return;
             }
             RowFiller rowFiller = new RowFiller(elementTypes, encoders, sortOrders, channelInKey, page);
-            if (valueStore != null && startPage(page)) {
-                // the second regime: the rows this page adds hand their values to the lane
-                if (run.addRows(page, rowFiller, 0)) {
-                    updateMinCompetitive();
-                }
+            if (valueStore != null && addRowsWithRun(page, rowFiller)) {
+                // a value run is armed and took the rows; the loop below is that of an operator that never spills
                 return;
             }
 
             for (int i = 0; i < page.getPositionCount(); i++) {
-                try {
-                    if (spare == null) {
-                        spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
-                    } else {
-                        spare.clear();
-                    }
-                    rowFiller.writeKey(i, spare);
-                } catch (CircuitBreakingException e) {
-                    modified |= spillAfterTrip(e, page, rowFiller, i);
-                    break;
+                if (spare == null) {
+                    spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                } else {
+                    spare.clear();
                 }
+                rowFiller.writeKey(i, spare);
 
                 // This is `inputQueue.insertWithOverflow` followed by filling in the value only if we inserted.
                 // We must write values BEFORE modifying the queue so that if writeValues throws (e.g. circuit
                 // breaker), spare is not left in both the queue and the spare field (which would double-close).
                 if (inputQueue.size() < inputQueue.topCount) {
                     // Heap not yet full, just add elements
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
+                    rowFiller.writeValues(i, spare);
                     if (globalTopK != null) {
                         spare.contributed = false;
                         uncontributedGlobalKeys++;
@@ -564,12 +551,7 @@ public class TopNOperator implements Operator, Accountable {
                 } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
                     // Heap full AND this node fits in it.
                     TopNRow nextSpare = inputQueue.top();
-                    try {
-                        rowFiller.writeValues(i, spare);
-                    } catch (CircuitBreakingException e) {
-                        modified |= spillAfterTrip(e, page, rowFiller, i);
-                        break;
-                    }
+                    rowFiller.writeValues(i, spare);
                     if (globalTopK != null) {
                         boolean evictedWasUncontributed = nextSpare.contributed == false;
                         spare.contributed = false;
@@ -610,6 +592,88 @@ public class TopNOperator implements Operator, Accountable {
                 receiveNanos += System.nanoTime() - start;
             }
         }
+    }
+
+    /**
+     * The rows of a page for an operator whose query may spill, once a value run is armed: the run's own loop after
+     * the switch, and before it the loop of {@link #addInput} with the backstop of {@link #spillAfterTrip} at the
+     * three places a row can trip the breaker before it enters the heap. Returns false, the page untouched, while
+     * no run is armed: no trip can become a spill then, and the rows are for {@link #addInput}'s loop, which is the
+     * loop of an operator that never spills and has nothing of this in it. The three loops change together.
+     */
+    private boolean addRowsWithRun(Page page, RowFiller rowFiller) {
+        if (startPage(page)) {
+            // the second regime: the rows this page adds hand their values to the lane
+            if (run.addRows(page, rowFiller, 0)) {
+                updateMinCompetitive();
+            }
+            return true;
+        }
+        if (run == null) {
+            return false;
+        }
+        boolean modified = false;
+        for (int i = 0; i < page.getPositionCount(); i++) {
+            try {
+                if (spare == null) {
+                    spare = new TopNRow(breaker, rowFiller.preAllocatedKeysSize(), rowFiller.preAllocatedValueSize());
+                } else {
+                    spare.clear();
+                }
+                rowFiller.writeKey(i, spare);
+            } catch (CircuitBreakingException e) {
+                modified |= spillAfterTrip(e, page, rowFiller, i);
+                break;
+            }
+
+            // As in addInput, the values are written before the queue is modified.
+            if (inputQueue.size() < inputQueue.topCount) {
+                try {
+                    rowFiller.writeValues(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
+                }
+                if (globalTopK != null) {
+                    spare.contributed = false;
+                    uncontributedGlobalKeys++;
+                }
+                inputQueue.add(spare);
+                spare = null;
+                modified = true;
+                if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                    flushPendingGlobalKeys();
+                }
+            } else if (inputQueue.lessThan(inputQueue.top(), spare)) {
+                TopNRow nextSpare = inputQueue.top();
+                try {
+                    rowFiller.writeValues(i, spare);
+                } catch (CircuitBreakingException e) {
+                    modified |= spillAfterTrip(e, page, rowFiller, i);
+                    break;
+                }
+                if (globalTopK != null) {
+                    boolean evictedWasUncontributed = nextSpare.contributed == false;
+                    spare.contributed = false;
+                    if (evictedWasUncontributed == false) {
+                        uncontributedGlobalKeys++;
+                    }
+                }
+                inputQueue.updateTop(spare);
+                spare = nextSpare;
+                modified = true;
+                if (globalTopK != null && uncontributedGlobalKeys >= globalTopKMaxPendingKeys) {
+                    flushPendingGlobalKeys();
+                }
+            } else if (inputOrdering == InputOrdering.SORTED) {
+                // see addInput: nothing after this row competes
+                break;
+            }
+        }
+        if (modified) {
+            updateMinCompetitive();
+        }
+        return true;
     }
 
     private void maybeMergeGlobalTopK() {
