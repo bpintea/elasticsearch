@@ -710,36 +710,65 @@ public class HashAggregationOperator implements Operator {
 
     @Override
     public void addInput(Page page) {
+        // an operator that cannot freeze takes a page in the method it has without a query scope, byte for byte
+        if (spill == null) {
+            addInputResident(page);
+        } else {
+            addInputMayFreeze(page);
+        }
+    }
+
+    /** What {@link #needsInput} answers for an operator that cannot freeze. */
+    private boolean needsInputResident() {
+        return output == null && pendingInputPage == null && finished == false;
+    }
+
+    private void addInputResident(Page page) {
         // will be promoted to the parallel operator
         if (page.getBlockCount() == 1 && page.getBlock(0) instanceof PartitionedAggregationBlock pb) {
-            if (spill != null) {
-                // only an operator whose functions all partition sends them, and its receiver partitions as well
-                page.releaseBlocks();
-                throw new IllegalStateException("an aggregation that may freeze received partitioned blocks");
-            }
             pb.mustIncRef();
             partitionedAggregationBlocks.add(pb);
             page.close();
             return;
         }
+        checkState(needsInputResident(), "Operator is already finishing");
+        requireNonNull(page, "page is null");
+        final boolean toEmit;
+        boolean success = false;
+        try {
+            toEmit = canEmitCurrentBatchPeriodically() && periodicEmitThresholdReachedResident() && prepareForPeriodicEmit(page);
+            success = true;
+        } finally {
+            if (success == false) {
+                page.releaseBlocks();
+            }
+        }
+        if (toEmit) {
+            pendingInputPage = page;
+            emit();
+        } else {
+            processInputPage(page);
+        }
+    }
+
+    private void addInputMayFreeze(Page page) {
+        if (page.getBlockCount() == 1 && page.getBlock(0) instanceof PartitionedAggregationBlock) {
+            // only an operator whose functions all partition sends them, and its receiver partitions as well
+            page.releaseBlocks();
+            throw new IllegalStateException("an aggregation that may freeze received partitioned blocks");
+        }
         // the appends bound is advisory: the driver consults it through needsInput before it hands a page over, and a
         // page handed over is routed or held whatever the count stands at, so the operator never refuses one over it
         if (output != null || pendingInputPage != null || finished || held != null) {
-            // built only for a page refused: the test runs on every page. Without a scope that spills, nothing is held and
-            // the state is main's, and so is the message
-            throw new IllegalArgumentException(
-                spill == null ? "Operator is already finishing" : "Operator cannot take input: " + inputState()
-            );
+            // built only for a page refused: the test runs on every page
+            throw new IllegalArgumentException("Operator cannot take input: " + inputState());
         }
         requireNonNull(page, "page is null");
-        if (spill != null) {
-            addInputSpilling(page, false);
-            return;
-        }
-        addInputResident(page);
+        addInputSpilling(page, false);
     }
 
-    private void addInputResident(Page page) {
+    /** A page of an operator that may freeze and has not: the emit check and the page, as without a scope. */
+    private void addInputUnfrozen(Page page) {
         final boolean toEmit;
         boolean success = false;
         try {
@@ -1030,6 +1059,11 @@ public class HashAggregationOperator implements Operator {
             // the frozen groups are what the route keeps resident; an emit would drop them and route every row
             return false;
         }
+        return periodicEmitThresholdReachedResident();
+    }
+
+    /** {@link #periodicEmitThresholdReached} of an operator that cannot freeze, as it is without a query scope. */
+    private boolean periodicEmitThresholdReachedResident() {
         if (rowsAddedInCurrentBatch == 0) {
             return false;
         }
@@ -1249,7 +1283,7 @@ public class HashAggregationOperator implements Operator {
                 if (deferred) {
                     processInputPage(page);
                 } else {
-                    addInputResident(page);
+                    addInputUnfrozen(page);
                 }
                 return;
             }
