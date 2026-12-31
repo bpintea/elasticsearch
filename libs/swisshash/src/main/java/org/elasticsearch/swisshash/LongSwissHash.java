@@ -326,34 +326,6 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
     }
 
     /**
-     * Builds a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the capacity at least once.
-     * If building it fails, for example because the breaker trips, the capacity, the grow threshold and the key pages are
-     * as they were and the current core is untouched, so the table keeps working.
-     */
-    private BigCore newBigCore(int minSize) {
-        final int oldCapacity = capacity;
-        final int oldMask = mask;
-        final int oldNextGrowSize = nextGrowSize;
-        final int oldGrowCount = growCount;
-        boolean success = false;
-        try {
-            do {
-                growTracking();
-            } while (nextGrowSize < minSize);
-            BigCore core = new BigCore();
-            success = true;
-            return core;
-        } finally {
-            if (success == false) {
-                capacity = oldCapacity;
-                mask = oldMask;
-                nextGrowSize = oldNextGrowSize;
-                growCount = oldGrowCount;
-            }
-        }
-    }
-
-    /**
      * Open addressed hash table with linear probing. Empty {@code id}s are
      * encoded as {@code -1}. This hash table can't grow, and is instead
      * replaced by a {@link BigCore}.
@@ -434,9 +406,36 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             transitionToBigCore(0);
         }
 
+        /**
+         * Replaces this core by a {@link BigCore} large enough to hold at least {@code minSize} entries, growing the
+         * capacity at least once. The small core is released only once the big core exists: if building it fails, for
+         * example because the breaker trips, the capacity, the grow threshold and the key pages are as they were and
+         * this core is untouched, so the table keeps working.
+         * <p>
+         * Kept whole in this method, with its restore, rather than split into helpers small enough for the JIT to
+         * inline where they are rarely called: {@link #addWithHash} then has one call in its grow branch, as it had
+         * before the restore, and not the calls and the stores of a grow.
+         */
         void transitionToBigCore(int minSize) {
-            // the small core is released only once the big core exists, so a failure leaves the table as it was
-            bigCore = newBigCore(minSize);
+            final int oldCapacity = capacity;
+            final int oldMask = mask;
+            final int oldNextGrowSize = nextGrowSize;
+            final int oldGrowCount = growCount;
+            BigCore newBigCore = null;
+            try {
+                do {
+                    growTracking();
+                } while (nextGrowSize < minSize);
+                newBigCore = new BigCore();
+            } finally {
+                if (newBigCore == null) {
+                    capacity = oldCapacity;
+                    mask = oldMask;
+                    nextGrowSize = oldNextGrowSize;
+                    growCount = oldGrowCount;
+                }
+            }
+            bigCore = newBigCore;
             rehash();
             close();
             smallCore = null;
@@ -780,9 +779,31 @@ public final class LongSwissHash extends SwissHash implements LongHashTable, Par
             grow(0);
         }
 
+        /**
+         * Replaces this core by one large enough to hold at least {@code minSize} entries, growing the capacity at
+         * least once. This core is released only once the new one exists: if building it fails, the capacity, the
+         * grow threshold and the key pages are as they were and this core is untouched, so the table keeps working.
+         * Kept whole in this method for the reason given at {@link SmallCore#transitionToBigCore(int)}.
+         */
         private void grow(int minSize) {
-            // this core is released only once the new one exists, so a failure leaves the table as it was
-            var newBigCore = newBigCore(minSize);
+            final int oldCapacity = capacity;
+            final int oldMask = mask;
+            final int oldNextGrowSize = nextGrowSize;
+            final int oldGrowCount = growCount;
+            BigCore newBigCore = null;
+            try {
+                do {
+                    growTracking();
+                } while (nextGrowSize < minSize);
+                newBigCore = new BigCore();
+            } finally {
+                if (newBigCore == null) {
+                    capacity = oldCapacity;
+                    mask = oldMask;
+                    nextGrowSize = oldNextGrowSize;
+                    growCount = oldGrowCount;
+                }
+            }
             rehash(newBigCore);
             bigCore = newBigCore;
             close();
