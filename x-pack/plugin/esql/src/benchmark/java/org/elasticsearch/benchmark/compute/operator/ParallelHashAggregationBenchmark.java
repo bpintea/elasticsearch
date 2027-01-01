@@ -119,6 +119,25 @@ public class ParallelHashAggregationBenchmark {
     public static class Held {
         public long peakBytes;
         public long breakerCalls;
+        /** The worker tasks the operator scheduled, those that found nothing to do among them. */
+        public long workerTasks;
+        /** The pages the driver hashed itself when it found the input full, the times it did and the time that took. */
+        public long driverPages;
+        public long driverDrains;
+        public long driverDrainNanos;
+        /** The splits and their time, on whichever thread. */
+        public long splits;
+        public long splitNanos;
+        /** The time in the hash, in the aggregators and in the emit, summed over the workers' operators. */
+        public long hashNanos;
+        public long aggregationNanos;
+        public long emitNanos;
+        /** The rows the driver emitted itself in phase two and the time that took. */
+        public long driverEmitRows;
+        public long driverEmitNanos;
+        /** The driver's time in the operator's addInput, its own drains included, and in finish. */
+        public long addInputNanos;
+        public long finishNanos;
     }
 
     private AggregationSpillHarness harness;
@@ -155,6 +174,19 @@ public class ParallelHashAggregationBenchmark {
         AggregationSpillHarness.checkResult(result, groups, "[" + keys + "] in [" + mode + "]");
         held.peakBytes = harness.peakBytes();
         held.breakerCalls = harness.breakerCalls();
+        held.workerTasks = harness.counter("partitioning.worker_tasks");
+        held.driverPages = harness.counter("partitioning.add_input_inline_rows") / AggregationSpillHarness.ROWS_PER_PAGE;
+        held.driverDrains = harness.counter("partitioning.add_input_inline_count");
+        held.driverDrainNanos = harness.counter("partitioning.add_input_inline_nanos");
+        held.splits = harness.counter("partitioning.split_count");
+        held.splitNanos = harness.counter("partitioning.split_nanos");
+        held.hashNanos = harness.counter("hash_nanos");
+        held.aggregationNanos = harness.counter("aggregation_nanos");
+        held.emitNanos = harness.counter("emit_nanos");
+        held.driverEmitRows = harness.counter("partitioning.inline_emit_rows");
+        held.driverEmitNanos = harness.counter("partitioning.inline_emit_nanos");
+        held.addInputNanos = harness.counter("partitioning.add_input_nanos");
+        held.finishNanos = harness.counter("partitioning.finish_nanos");
         return result[0];
     }
 }
