@@ -19,6 +19,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.CountAggregatorFunction;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
@@ -48,10 +49,13 @@ import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.CircuitBreakerStats;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -118,6 +122,8 @@ final class AggregationSpillHarness implements Releasable {
     private final MemorySpillStore store;
     private final QueryScope scope;
     private final QueryScope.Lease lease;
+    /** What the aggregation's status counted over the last {@link #run}, by field; see {@link #counter}. */
+    private Map<String, Long> counters = Map.of();
 
     /**
      * @param workers the parallel aggregation's pool, zero for an operator without one
@@ -300,6 +306,7 @@ final class AggregationSpillHarness implements Releasable {
                 PlainActionFuture<Void> done = new PlainActionFuture<>();
                 Driver.start(threadContext, driverExecutor, driver, 10_000, done);
                 done.actionGet(TimeValue.timeValueMinutes(30));
+                counters = counters(driver.status().completedOperators());
                 if (inspect) {
                     // a spill status writes its fields only when something spilled
                     for (OperatorStatus status : driver.status().completedOperators()) {
@@ -313,6 +320,37 @@ final class AggregationSpillHarness implements Releasable {
             Releasables.close(allocation, localBreaker);
         }
         return new long[] { groups.get(), counts.get(), spilled };
+    }
+
+    /**
+     * A count of the aggregation's own status over the last {@link #run}, by the name of its field, those of the
+     * parallel operator after {@code partitioning.}: how the work went between the driver and the workers, which the
+     * time of a run alone does not say. Zero for a field the status does not have.
+     */
+    long counter(String name) {
+        return counters.getOrDefault(name, 0L);
+    }
+
+    private static Map<String, Long> counters(List<OperatorStatus> operators) {
+        Map<String, Long> counters = new HashMap<>();
+        for (OperatorStatus status : operators) {
+            if (status.status() instanceof HashAggregationOperator.Status) {
+                collect("", XContentHelper.convertToMap(XContentType.JSON.xContent(), Strings.toString(status.status()), false), counters);
+            }
+        }
+        return counters;
+    }
+
+    private static void collect(String prefix, Map<String, Object> fields, Map<String, Long> counters) {
+        for (Map.Entry<String, Object> field : fields.entrySet()) {
+            if (field.getValue() instanceof Number number) {
+                counters.merge(prefix + field.getKey(), number.longValue(), Long::sum);
+            } else if (field.getValue() instanceof Map<?, ?> nested) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> inner = (Map<String, Object>) nested;
+                collect(field.getKey() + ".", inner, counters);
+            }
+        }
     }
 
     /**
