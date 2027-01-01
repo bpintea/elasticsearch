@@ -69,6 +69,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1333,6 +1334,74 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
             runAll(tasks);
         }
         assertThat(groups, equalTo(rows));
+        driverContext.finish();
+        PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+        driverContext.waitForAsyncActions(asyncActionsDone);
+        asyncActionsDone.get(30, TimeUnit.SECONDS);
+        closeSpillingScopes();
+        assertThat("the query holds nothing once closed", driverContext.queryScope().usedBytes(), equalTo(0L));
+    }
+
+    /**
+     * An operator whose query may spill and whose registry is not armed hands a page to its workers as it does
+     * without a scope, through the method an operator without one hands it over with, and asks the scope only once it
+     * has: nothing stands between the page's queueing and the tasks scheduled for it. Seen from the pool: every task
+     * scheduled with a page comes out of that method, and none out of the question.
+     */
+    public void testAnUnarmedOperatorHandsAPageOverAsWithoutAScope() throws Exception {
+        assumeTrue("partitioned block hashes are not supported on this platform", PartitionedBlockHash.supportPartitioning());
+        MemorySpillStore store = newStore(MemorySpillStore.Completion.INLINE);
+        // far from its budget: the registry is never armed, and with no minimum every page asks the scope all it asks
+        DriverContext driverContext = spillingDriverContext(ByteSizeValue.ofGb(1), 0, store, EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        List<Runnable> tasks = new ArrayList<>();
+        List<List<String>> scheduledFrom = new ArrayList<>();
+        var config = new HashAggregationOperator.ParallelConfig(task -> {
+            scheduledFrom.add(Arrays.stream(new Throwable().getStackTrace()).map(f -> f.getClassName() + "." + f.getMethodName()).toList());
+            tasks.add(task);
+        }, 4, 2, 20_000, HashAggregationOperator.DEFAULT_PARTITIONING_MEMORY_THRESHOLD);
+        int rowsPerPage = 64;
+        WideKeysSource source = new WideKeysSource(driverContext.blockFactory(), 4, Integer.MAX_VALUE, rowsPerPage);
+        HashAggregationOperator origin = sumByWideKeysOperator(driverContext, config, 4);
+        long rows = 0;
+        ParallelHashAggregationOperator op;
+        try {
+            for (int page = 0; page < 8; page++) {
+                origin.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            op = new ParallelHashAggregationOperator(config, origin);
+        } finally {
+            origin.close();
+        }
+        long groups = 0;
+        try {
+            for (int page = 0; page < 16; page++) {
+                assertTrue("not armed, the operator takes every page", op.needsInput());
+                op.addInput(source.getOutput());
+                rows += rowsPerPage;
+            }
+            assertNull("far from its budget", op.armed());
+            assertThat("the pages had tasks scheduled", scheduledFrom, not(empty()));
+            for (List<String> frames : scheduledFrom) {
+                assertThat(frames, hasItem(ParallelHashAggregationOperator.class.getName() + ".handOver"));
+                assertThat(frames, not(hasItem(containsString("armIfDue"))));
+            }
+            op.finish();
+            for (int turns = 0; op.isFinished() == false; turns++) {
+                assertThat("the operator finishes", turns, lessThan(100_000));
+                runAll(tasks);
+                Page output = op.getOutput();
+                if (output != null) {
+                    groups += output.getPositionCount();
+                    output.releaseBlocks();
+                }
+            }
+        } finally {
+            op.close();
+            runAll(tasks);
+        }
+        assertThat(groups, equalTo(rows));
+        assertThat("nothing was written", store.bytesInUse(), equalTo(0L));
         driverContext.finish();
         PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
         driverContext.waitForAsyncActions(asyncActionsDone);

@@ -436,13 +436,31 @@ public final class ParallelHashAggregationOperator implements Operator {
         // read while the page is this thread's: the pages that wait are taken to be as large as this one. Summed in a
         // loop that allocates nothing: this is every page of an operator that is never armed
         final long pageBytes = askToArm ? SpillReplay.blockBytes(page) : 0;
+        handOver(page);
+        if (askToArm) {
+            // after the page is queued: a failure while the workers take the bounds leaves it to the close. And after
+            // the workers are scheduled for it: until the answer is yes the page goes to them as it does without a
+            // scope, with nothing between its queueing and their tasks
+            armIfDue(0, 0, in.size() * pageBytes);
+            if (armed != null) {
+                // the bounds hold from this page on: the workers are scheduled for it once more, by them
+                schedule(in.size());
+            }
+        }
+        addInputNanos += (System.nanoTime() - startNanos);
+    }
+
+    /**
+     * Queues the page for the workers and schedules them, as an operator without a query scope does: the whole of what
+     * happens to a page of one, and of one whose registry is not armed but for the question that follows.
+     */
+    private void handOver(Page page) {
         page.allowPassingToDifferentDriver();
         in.addPage(page);
-        final int pendingPages = in.size();
-        if (askToArm) {
-            // after the page is queued: a failure while the workers take the bounds leaves it to the close
-            armIfDue(0, 0, pendingPages * pageBytes);
-        }
+        schedule(in.size());
+    }
+
+    private void schedule(int pendingPages) {
         // Avoid scheduling too many workers in quick succession to process only a few pages:
         // scale up when the backlog grows by half the pages-per-worker target, and reset the
         // baseline when it shrinks by a full target so scaling can resume.
@@ -466,7 +484,6 @@ public final class ParallelHashAggregationOperator implements Operator {
             // Reset after the pending-page decreases by pages-per-worker, allowing to scale up again.
             lastPendingPages = pendingPages;
         }
-        addInputNanos += (System.nanoTime() - startNanos);
     }
 
     private void processInputPagesWithMainThread() {
